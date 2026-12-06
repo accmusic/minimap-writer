@@ -15,7 +15,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 REPO = "accmusic/minimap-writer"
 ASSET_NAME = "MinimapWriter.exe"
 API_URL = "https://api.github.com/repos/%s/releases/latest" % REPO
@@ -57,6 +57,15 @@ def check_latest(timeout=6):
     return tag.lstrip("vV"), url, data.get("body") or ""
 
 
+def cleanup_leftovers():
+    """Убирает недокачанный/непримененный MinimapWriter.exe.new от прошлого обновления."""
+    if is_frozen():
+        try:
+            os.remove(sys.executable + ".new")
+        except OSError:
+            pass
+
+
 def download_and_restart(url, progress=lambda done, total: None):
     """Скачивает новый exe и запускает подмену. После вызова программу надо закрыть."""
     if not is_frozen():
@@ -85,7 +94,7 @@ def download_and_restart(url, progress=lambda done, total: None):
             "chcp 65001 >nul\r\n"
             "set n=0\r\n"
             ":wait\r\n"
-            "timeout /t 1 /nobreak >nul\r\n"
+            "ping -n 2 127.0.0.1 >nul\r\n"
             "set /a n+=1\r\n"
             'move /y "%s" "%s" >nul 2>nul && goto ok\r\n'
             "if %%n%% lss 30 goto wait\r\n"

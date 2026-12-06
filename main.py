@@ -968,6 +968,7 @@ class App(tk.Tk):
 def main():
     winput.set_dpi_aware()
     winput.precise_timer(True)
+    updater.cleanup_leftovers()
     app = App()
     app.mainloop()
 
