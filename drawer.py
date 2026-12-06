@@ -4,9 +4,14 @@
 import math
 import time
 
-STROKE_START_HOLD = 0.04   # пауза после нажатия кнопки
-STROKE_END_HOLD = 0.07     # пауза в конце штриха
 END_NUDGE_PX = 4           # Dota теряет последнюю точку, если курсор не сдвинуть ещё на пару пикселей
+
+# Значения по умолчанию для скорости 7. Подобраны на живой Dota 2:
+# она берёт точку линии примерно раз в тик и сглаживает, поэтому
+# угол надо "подержать", а прямой отрезок можно вести быстро,
+# но не быстрее, чем за пару тиков.
+# Любое значение можно переопределить в config.json -> "tuning".
+TUNING_KEYS = ("px_per_ms", "seg_min_ms", "vertex_ms", "pen_ms", "start_hold_ms", "end_hold_ms", "step_px")
 
 
 def _nudge(st):
@@ -20,79 +25,115 @@ def _nudge(st):
     return x2 - (x2 - x1) * k, y2 - (y2 - y1) * k
 
 
-def timings(speed):
-    """speed 1..10 -> (шаг в пикселях, пауза на шаг в сек, пауза на углах, пауза между штрихами)."""
-    speed = max(1, min(10, int(speed)))
-    # Подобрано на живой Dota 2: она берёт точку линии примерно раз в тик
-    # и сглаживает, поэтому быстрые штрихи превращаются в зигзаги.
-    step_px = 3.0
-    px_per_ms = 0.06 + 0.06 * speed      # 7 -> 0.48 пикселя в мс
-    step_delay = step_px / px_per_ms / 1000.0
-    vertex_pause = max(20, 45 - 2.5 * speed) / 1000.0
-    pen_pause = max(15, 40 - 2.5 * speed) / 1000.0
-    return step_px, step_delay, vertex_pause, pen_pause
+def timings(speed, tune=None):
+    """speed 1..10 -> словарь таймингов (мс и px). tune переопределяет отдельные значения."""
+    s = max(1, min(10, int(speed)))
+    t = {
+        "step_px": 3.0,
+        "px_per_ms": 0.15 * s,                 # скорость на длинных прямых (7 -> 1.05 px/мс)
+        "seg_min_ms": max(30, 100 - 8 * s),    # любой отрезок не быстрее этого (7 -> 44 мс)
+        "vertex_ms": max(15, 40 - 2.5 * s),    # пауза на углу (7 -> 22 мс)
+        "pen_ms": max(12, 35 - 2.5 * s),       # пауза между штрихами (7 -> 17 мс)
+        "start_hold_ms": 40,                   # после нажатия кнопки
+        "end_hold_ms": 60,                     # в конце штриха (до и после "толчка")
+    }
+    if tune:
+        for k in TUNING_KEYS:
+            if k in tune and tune[k] is not None:
+                t[k] = float(tune[k])
+    return t
 
 
-def estimate_seconds(strokes, speed):
-    step_px, step_delay, vertex_pause, pen_pause = timings(speed)
+def _segment_ms(t, length):
+    return max(t["seg_min_ms"], length / max(t["px_per_ms"], 0.01))
+
+
+def estimate_seconds(strokes, speed, tune=None):
+    t = timings(speed, tune)
     total = 0.0
     for st in strokes:
-        total += 2 * pen_pause + STROKE_START_HOLD + 2 * STROKE_END_HOLD
+        total += 2 * t["pen_ms"] + t["start_hold_ms"] + 2 * t["end_hold_ms"]
         for (x1, y1), (x2, y2) in zip(st, st[1:]):
-            n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step_px))
-            total += n * step_delay + vertex_pause
-    return total
+            total += _segment_ms(t, math.hypot(x2 - x1, y2 - y1)) + t["vertex_ms"]
+    return total / 1000.0
 
 
 class Drawer:
     """
     backend - объект с методами move_to(x, y), mouse_left(down),
     key(down) и cursor_pos(). Так логику можно проверить без Windows.
+
+    Можно рисовать всё сразу (draw) или "сеансом": begin(), stroke()... end() -
+    так рисует живой чат, буква за буквой, не отпуская Ctrl.
     """
 
-    def __init__(self, backend):
+    def __init__(self, backend, speed=7, tune=None):
         self.b = backend
+        self.t = timings(speed, tune)
+        self.active = False
+        self.start_pos = None
+        self.pen_down = False
 
-    def draw(self, strokes, speed, should_abort=lambda: False, restore_cursor=True):
-        step_px, step_delay, vertex_pause, pen_pause = timings(speed)
-        start_pos = self.b.cursor_pos()
-        pen_down = False
-        aborted = False
+    def _sleep(self, ms):
+        if ms > 0:
+            time.sleep(ms / 1000.0)
+
+    def begin(self):
+        if self.active:
+            return
+        self.start_pos = self.b.cursor_pos()
+        self.b.key(True)
+        self.active = True
+        self._sleep(self.t["pen_ms"])
+
+    def stroke(self, st, should_abort=lambda: False):
+        """Рисует один штрих. Возвращает False, если прервали."""
+        t = self.t
+        self.b.move_to(*st[0])
+        self._sleep(t["pen_ms"])
+        self.b.mouse_left(True)
+        self.pen_down = True
+        self._sleep(t["start_hold_ms"])
+        ok = True
+        for (x1, y1), (x2, y2) in zip(st, st[1:]):
+            length = math.hypot(x2 - x1, y2 - y1)
+            n = max(1, int(length / t["step_px"]))
+            step = _segment_ms(t, length) / n
+            for i in range(1, n + 1):
+                k = i / n
+                self.b.move_to(x1 + (x2 - x1) * k, y1 + (y2 - y1) * k)
+                self._sleep(step)
+            self._sleep(t["vertex_ms"])
+            if should_abort():
+                ok = False
+                break
+        self._sleep(t["end_hold_ms"])
+        self.b.move_to(*_nudge(st))
+        self._sleep(t["end_hold_ms"])
+        self.b.mouse_left(False)
+        self.pen_down = False
+        self._sleep(t["pen_ms"])
+        return ok
+
+    def end(self, restore_cursor=True):
+        if self.pen_down:
+            self.b.mouse_left(False)
+            self.pen_down = False
+        if self.active:
+            self.b.key(False)
+            self.active = False
+            if restore_cursor and self.start_pos:
+                time.sleep(0.01)
+                self.b.move_to(*self.start_pos)
+
+    def draw(self, strokes, should_abort=lambda: False, restore_cursor=True):
+        ok = True
         try:
-            self.b.key(True)
-            time.sleep(pen_pause)
+            self.begin()
             for st in strokes:
-                if should_abort():
-                    aborted = True
-                    break
-                self.b.move_to(*st[0])
-                time.sleep(pen_pause)
-                self.b.mouse_left(True)
-                pen_down = True
-                time.sleep(STROKE_START_HOLD)
-                for (x1, y1), (x2, y2) in zip(st, st[1:]):
-                    n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step_px))
-                    for i in range(1, n + 1):
-                        t = i / n
-                        self.b.move_to(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
-                        time.sleep(step_delay)
-                    time.sleep(vertex_pause)
-                    if should_abort():
-                        aborted = True
-                        break
-                time.sleep(STROKE_END_HOLD)
-                self.b.move_to(*_nudge(st))
-                time.sleep(STROKE_END_HOLD)
-                self.b.mouse_left(False)
-                pen_down = False
-                time.sleep(pen_pause)
-                if aborted:
+                if should_abort() or not self.stroke(st, should_abort):
+                    ok = False
                     break
         finally:
-            if pen_down:
-                self.b.mouse_left(False)
-            self.b.key(False)
-            if restore_cursor:
-                time.sleep(0.01)
-                self.b.move_to(*start_pos)
-        return not aborted
+            self.end(restore_cursor)
+        return ok

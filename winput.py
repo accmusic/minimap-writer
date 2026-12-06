@@ -306,3 +306,114 @@ def capture_hotkey(timeout=10.0, should_cancel=lambda: False):
                 return "+".join(mods + [name])
         time.sleep(0.01)
     return None
+
+
+# ---------------- перехват клавиатуры для чата ----------------
+# Пока открыт чат, нажатия НЕ доходят до игры (иначе буквы Q/W/E... кастовали бы
+# способности), а превращаются в текст с учётом раскладки (рус/англ).
+# Модификаторы (Shift/Ctrl/Alt/Win, CapsLock) пропускаются, чтобы работали
+# заглавные и переключение раскладки. Наши собственные нажатия (Ctrl при
+# рисовании) помечены как injected и тоже пропускаются.
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN, WM_SYSKEYDOWN = 0x0100, 0x0104
+LLKHF_INJECTED = 0x10
+LRESULT = ctypes.c_ssize_t
+_PASS_VKS = {0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x14, 0x90}
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, ctypes.c_void_p, wt.DWORD)
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.CallNextHookEx.argtypes = (ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.GetWindowThreadProcessId.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+user32.GetKeyboardLayout.restype = ctypes.c_void_p
+user32.ToUnicodeEx.argtypes = (wt.UINT, wt.UINT, ctypes.c_char_p, ctypes.c_wchar_p, ctypes.c_int,
+                               wt.UINT, ctypes.c_void_p)
+kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+
+def _vk_to_text(vk, scan):
+    state = (ctypes.c_ubyte * 256)()
+    if is_pressed(0x10):
+        state[0x10] = 0x80
+    if user32.GetKeyState(0x14) & 1:
+        state[0x14] = 0x01
+    fg = user32.GetForegroundWindow()
+    tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    hkl = user32.GetKeyboardLayout(tid)
+    buf = ctypes.create_unicode_buffer(8)
+    n = user32.ToUnicodeEx(vk, scan, ctypes.cast(state, ctypes.c_char_p), buf, 8, 0x4, hkl)
+    if n > 0:
+        return buf.value[:n]
+    return ""
+
+
+class ChatKeyboard:
+    """callback(kind, value): kind = "char" | "enter" | "esc" | "back". Вызывается из потока хука."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self._thread = None
+        self._tid = None
+        self._proc = HOOKPROC(self._hook)   # ссылку держим, иначе сборщик мусора её удалит
+
+    def _hook(self, code, wparam, lparam):
+        if code == 0:
+            kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            injected = kb.flags & LLKHF_INJECTED
+            vk = kb.vkCode
+            if not injected and vk not in _PASS_VKS:
+                # Ctrl/Alt + клавиша (например Alt+Shift, Ctrl+V) не трогаем
+                if is_pressed(0x11) or is_pressed(0x12):
+                    return user32.CallNextHookEx(None, code, wparam, lparam)
+                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    try:
+                        if vk == 0x0D:
+                            self.callback("enter", None)
+                        elif vk == 0x1B:
+                            self.callback("esc", None)
+                        elif vk == 0x08:
+                            self.callback("back", None)
+                        else:
+                            txt = _vk_to_text(vk, kb.scanCode)
+                            if txt and txt.isprintable():
+                                self.callback("char", txt)
+                    except Exception:
+                        pass
+                return 1   # проглатываем: игра это нажатие не увидит
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        ready = threading.Event()
+
+        def run():
+            self._tid = kernel32.GetCurrentThreadId()
+            hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+            ready.set()
+            msg = wt.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+            if hook:
+                user32.UnhookWindowsHookEx(hook)
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        ready.wait(1)
+
+    def stop(self):
+        if self._thread and self._thread.is_alive() and self._tid:
+            user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            self._thread.join(1)
+        self._thread = None
+        self._tid = None

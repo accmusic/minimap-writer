@@ -92,3 +92,78 @@ def layout(text, rect, margin=0.08, max_letter_px=40.0, valign="center"):
 def unsupported_chars(text):
     t = font.normalize(text).replace("\n", "").replace("|", "")
     return sorted({c for c in t if not font.supported(c)})
+
+
+# ---------------- размер "N букв на ширину карты" ----------------
+
+def units_for_chars(n):
+    """Ширина строки из n обычных букв в единицах шрифта."""
+    n = max(1, int(n))
+    return n * font.DEFAULT_WIDTH + (n - 1) * font.LETTER_GAP
+
+
+def cap_px_for(rect, margin=0.08, chars_per_line=5):
+    """Высота букв (px), при которой chars_per_line букв занимают всю ширину карты."""
+    box_w = rect[2] * (1 - 2 * margin)
+    return font.CAP_HEIGHT * box_w / units_for_chars(chars_per_line)
+
+
+class LiveGrid:
+    """
+    Раскладка для живого чата: буквы рисуются по одной, сразу как набраны,
+    поэтому длина фразы заранее неизвестна. Размер фиксированный:
+    chars_per_line букв на ширину карты, строки сверху вниз, после
+    последней строки - снова первая (старые линии к тому времени гаснут).
+    """
+
+    LINE_GAP = 2.8   # расстояние между строками в единицах шрифта
+
+    def __init__(self, rect, margin=0.08, chars_per_line=5):
+        left, top, w, h = rect
+        self.box_l = left + w * margin
+        box_w = w * (1 - 2 * margin)
+        box_h = h * (1 - 2 * margin)
+        self.width_units = units_for_chars(chars_per_line)
+        self.scale = box_w / self.width_units
+        cap = font.CAP_HEIGHT * self.scale
+        self.line_h = (font.CAP_HEIGHT + self.LINE_GAP) * self.scale
+        self.max_lines = max(1, int((box_h - cap) / self.line_h) + 1)
+        block_h = cap + (self.max_lines - 1) * self.line_h
+        self.top = top + (h - block_h) / 2
+        self.x = 0.0
+        self.line = 0
+
+    @property
+    def letter_px(self):
+        return font.CAP_HEIGHT * self.scale
+
+    def newline(self):
+        self.x = 0.0
+        self.line = (self.line + 1) % self.max_lines
+
+    def add(self, ch):
+        """Возвращает штрихи (в пикселях) для одного набранного символа."""
+        ch = font.normalize(ch)
+        if ch == "\n":
+            self.newline()
+            return []
+        if ch == " ":
+            if self.x > 0:
+                # Длину следующего слова не знаем, поэтому если строка заполнена
+                # больше чем наполовину, новое слово начинаем с новой строки.
+                if self.x >= self.width_units * 0.5:
+                    self.newline()
+                else:
+                    self.x += font.SPACE_WIDTH + font.LETTER_GAP
+            return []
+        if not font.supported(ch):
+            return []
+        cw = font.char_width(ch)
+        if self.x > 0 and self.x + cw > self.width_units + 0.01:
+            self.newline()
+        y0 = self.top + self.line * self.line_h
+        x0 = self.box_l + self.x * self.scale
+        strokes = [[(x0 + px * self.scale, y0 + py * self.scale) for px, py in st]
+                   for st in font.GLYPHS[ch]]
+        self.x += cw + font.LETTER_GAP
+        return strokes

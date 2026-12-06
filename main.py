@@ -50,7 +50,10 @@ DEFAULT_CONFIG = {
     "wheel_key": "7",         # клавиша колеса фраз
     "draw_key": "ctrl",       # в Dota рисование: Ctrl + ЛКМ
     "speed": 7,
-    "max_letter_px": 40,
+    "chars_per_line": 5,      # размер: сколько букв помещается на ширину карты
+    "chat_key": "8",          # клавиша чата
+    "chat_mode": "live",      # live - рисовать сразу при наборе, enter - по Enter
+    "tuning": {},             # тонкая настройка скорости (см. drawer.py)
     "margin": 0.08,
     "valign": "center",
     "move_method": "sendinput",
@@ -63,6 +66,7 @@ WHEEL_MAX = 8
 WHEEL_DEADZONE = 28      # ближе к центру - ничего не выбрано
 TAP_TIME = 0.25          # короче - режим "нажал и отпустил"
 ARROWS8 = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"]
+CHAT_MODE_RU = {"live": "Рисовать сразу при наборе", "enter": "Рисовать по Enter (подгон под размер)"}
 VALIGN_RU = {"center": "По центру", "top": "Сверху", "bottom": "Снизу"}
 DRAW_KEY_RU = {"ctrl": "Ctrl (по умолчанию)", "alt": "Alt", "shift": "Shift", "none": "Без клавиши"}
 MOVE_RU = {"sendinput": "SendInput (обычно)", "setcursorpos": "SetCursorPos (если первый не рисует)"}
@@ -245,6 +249,57 @@ class WheelOverlay:
         c.tag_raise(self.pointer)
 
 
+class ChatOverlay:
+    """Строка чата поверх игры. Не забирает фокус: текст ловит перехват клавиатуры."""
+
+    W, H = 700, 74
+
+    def __init__(self, root):
+        self.root = root
+        self.top = tk.Toplevel(root)
+        self.top.overrideredirect(True)
+        self.top.attributes("-topmost", True)
+        self.top.attributes("-alpha", 0.0)
+        self.top.configure(bg="#11151a")
+        self.top.geometry("%dx%d+-4000+-4000" % (self.W, self.H))
+        frame = tk.Frame(self.top, bg="#11151a", highlightthickness=2, highlightbackground="#e0a42a")
+        frame.pack(fill="both", expand=True)
+        self.lbl = tk.Label(frame, text="", bg="#11151a", fg="#ffffff", anchor="w",
+                            font=("Segoe UI", 16, "bold"), padx=12)
+        self.lbl.pack(fill="x", pady=(6, 0))
+        self.hint = tk.Label(frame, text="", bg="#11151a", fg="#9aa3ad", anchor="w",
+                             font=("Segoe UI", 9), padx=12)
+        self.hint.pack(fill="x")
+        self.top.update_idletasks()
+        self.hwnd = ctypes.windll.user32.GetAncestor(self.top.winfo_id(), 2)
+        style = ctypes.windll.user32.GetWindowLongW(self.hwnd, -20)
+        style |= 0x80000 | 0x20 | 0x08000000 | 0x80 | 0x8
+        ctypes.windll.user32.SetWindowLongW(self.hwnd, -20, style)
+        self.base_hint = ""
+
+    def show(self, live):
+        sw, sh = winput.screen_size()
+        x, y = int(sw / 2 - self.W / 2), int(sh * 0.68)
+        self.base_hint = ("Буквы рисуются сразу. " if live else "Нарисую после Enter. ") + \
+            "Enter — готово · Esc — отмена · клавиши сейчас не идут в игру"
+        self.hint.configure(text=self.base_hint, fg="#9aa3ad")
+        self.top.geometry("+%d+%d" % (x, y))
+        self.top.update_idletasks()
+        ctypes.windll.user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x2 | 0x1 | 0x10 | 0x40)
+        self.top.attributes("-alpha", 0.92)
+
+    def set_text(self, text):
+        self.lbl.configure(text="Миникарта:  " + text + "▌")
+
+    def flash(self, msg):
+        self.hint.configure(text=msg, fg="#ffc83d")
+        self.root.after(900, lambda: self.hint.configure(text=self.base_hint, fg="#9aa3ad"))
+
+    def hide(self):
+        self.top.attributes("-alpha", 0.0)
+        self.top.geometry("+-4000+-4000")
+
+
 # ---------------------------------------------------------------- диалог фразы
 class PresetDialog(tk.Toplevel):
     def __init__(self, master, title, text="", hotkey="", preset_index=None):
@@ -329,9 +384,12 @@ class App(tk.Tk):
         self.calib_step = 0
         self.calib_p1 = None
         self.capturing = False
+        self.chat = None
 
         self._build_ui()
         self.overlay = WheelOverlay(self)
+        self.chat_overlay = ChatOverlay(self)
+        self.chat_kb = winput.ChatKeyboard(lambda kind, val: self.events.put(("chatkey", kind, val)))
         self.poller = winput.HotkeyPoller(lambda tag, ev, vks: self.events.put(("key", tag, ev, vks)))
         self.refresh_all()
         self.after(8, self._pump)
@@ -425,8 +483,8 @@ class App(tk.Tk):
                                  command=lambda v: self.apply_settings())
         self.sc_speed.grid(row=0, column=5, sticky="w")
 
-        ttk.Label(st, text="Макс. высота букв, px:").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.sp_size = ttk.Spinbox(st, from_=8, to=120, width=6, command=self.apply_settings)
+        ttk.Label(st, text="Размер: букв на ширину карты:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.sp_size = ttk.Spinbox(st, from_=3, to=14, width=6, command=self.apply_settings)
         self.sp_size.grid(row=1, column=1, sticky="w", padx=(4, 16), pady=(6, 0))
         self.sp_size.bind("<FocusOut>", lambda e: self.apply_settings())
         self.sp_size.bind("<Return>", lambda e: self.apply_settings())
@@ -440,6 +498,18 @@ class App(tk.Tk):
         self.cb_move = ttk.Combobox(st, values=list(MOVE_RU.values()), state="readonly", width=30)
         self.cb_move.grid(row=1, column=5, sticky="w", pady=(6, 0))
         self.cb_move.bind("<<ComboboxSelected>>", lambda e: self.apply_settings())
+
+        ttk.Label(st, text="Клавиша чата:").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        hrow = ttk.Frame(st)
+        hrow.grid(row=3, column=1, sticky="w", padx=(4, 16), pady=(6, 0))
+        self.lbl_chat = ttk.Label(hrow, text="", width=12)
+        self.lbl_chat.pack(side="left")
+        self.b_chat = ttk.Button(hrow, text="Назначить…", command=lambda: self.capture_setting("chat_key", self.b_chat))
+        self.b_chat.pack(side="left", padx=(4, 0))
+        ttk.Label(st, text="Чат:").grid(row=3, column=2, sticky="w", pady=(6, 0))
+        self.cb_chat_mode = ttk.Combobox(st, values=list(CHAT_MODE_RU.values()), state="readonly", width=34)
+        self.cb_chat_mode.grid(row=3, column=3, columnspan=3, sticky="w", padx=(4, 0), pady=(6, 0))
+        self.cb_chat_mode.bind("<<ComboboxSelected>>", lambda e: self.apply_settings())
 
         ttk.Label(st, text="Клавиша калибровки:").grid(row=2, column=0, sticky="w", pady=(6, 0))
         crow = ttk.Frame(st)
@@ -466,9 +536,11 @@ class App(tk.Tk):
         self._loading = True
         self.cb_wheel.set(c["wheel_key"])
         self.lbl_calib.configure(text=c["calib_key"])
+        self.lbl_chat.configure(text=c["chat_key"])
+        self.cb_chat_mode.set(CHAT_MODE_RU.get(c["chat_mode"], CHAT_MODE_RU["live"]))
         self.cb_draw.set(DRAW_KEY_RU.get(c["draw_key"], DRAW_KEY_RU["ctrl"]))
         self.sc_speed.set(c["speed"])
-        self.sp_size.set(c["max_letter_px"])
+        self.sp_size.set(c["chars_per_line"])
         self.cb_valign.set(VALIGN_RU.get(c["valign"], VALIGN_RU["center"]))
         self.cb_move.set(MOVE_RU.get(c["move_method"], MOVE_RU["sendinput"]))
         self._loading = False
@@ -508,7 +580,7 @@ class App(tk.Tk):
         self.update_preview()
 
     def rebind(self):
-        b = [(self.cfg["wheel_key"], "wheel"), ("Esc", "esc")]
+        b = [(self.cfg["wheel_key"], "wheel"), (self.cfg["chat_key"], "chat"), ("Esc", "esc")]
         for i, p in enumerate(self.cfg["presets"]):
             if p.get("hotkey"):
                 b.append((p["hotkey"], ("preset", i)))
@@ -535,9 +607,11 @@ class App(tk.Tk):
         c["draw_key"] = inv.get(self.cb_draw.get(), "ctrl")
         c["speed"] = int(self.sc_speed.get())
         try:
-            c["max_letter_px"] = max(8, min(120, int(float(self.sp_size.get()))))
+            c["chars_per_line"] = max(3, min(14, int(float(self.sp_size.get()))))
         except ValueError:
-            self.sp_size.set(c["max_letter_px"])
+            self.sp_size.set(c["chars_per_line"])
+        inv = {v: k for k, v in CHAT_MODE_RU.items()}
+        c["chat_mode"] = inv.get(self.cb_chat_mode.get(), "live")
         inv = {v: k for k, v in VALIGN_RU.items()}
         c["valign"] = inv.get(self.cb_valign.get(), "center")
         inv = {v: k for k, v in MOVE_RU.items()}
@@ -620,6 +694,8 @@ class App(tk.Tk):
 
         if skip_setting != "wheel_key" and same(self.cfg["wheel_key"]):
             return "колесо фраз"
+        if skip_setting != "chat_key" and same(self.cfg["chat_key"]):
+            return "чат"
         if skip_setting != "calib_key" and same(self.cfg["calib_key"]):
             return "калибровка"
         for i, pr in enumerate(self.cfg["presets"]):
@@ -658,6 +734,7 @@ class App(tk.Tk):
             self._loading = True
             self.cb_wheel.set(self.cfg["wheel_key"])
             self.lbl_calib.configure(text=self.cfg["calib_key"])
+            self.lbl_chat.configure(text=self.cfg["chat_key"])
             self._loading = False
             self.rebind()
             self.status.set("Назначено: %s" % key)
@@ -731,7 +808,7 @@ class App(tk.Tk):
         ox, oy = (240 - pw) / 2, (240 - ph) / 2
         c.create_rectangle(ox, oy, ox + pw, oy + ph, outline="#3c5a44")
         strokes, letter_px = layout.layout(text, (l, t, w, h), self.cfg["margin"],
-                                           self.cfg["max_letter_px"], self.cfg["valign"])
+                                           self.letter_cap(), self.cfg["valign"])
         for st in strokes:
             pts = []
             for x, y in st:
@@ -739,10 +816,12 @@ class App(tk.Tk):
             if len(pts) >= 4:
                 c.create_line(*pts, fill="#ffd400", width=2)
         if strokes:
-            secs = drawer.estimate_seconds(strokes, self.cfg["speed"])
+            secs = drawer.estimate_seconds(strokes, self.cfg["speed"], self.cfg.get("tuning"))
             msg = "Высота букв: %d px · штрихов: %d · ~%.1f с" % (letter_px, len(strokes), secs)
             if letter_px < 12:
                 msg += "\nМелковато — сократи фразу или раздели «|»."
+            msg += "\nВ чате буквы будут по %d px." % layout.cap_px_for(self.cfg["minimap"], self.cfg["margin"],
+                                                                       self.cfg["chars_per_line"])
             bad = layout.unsupported_chars(text)
             if bad:
                 msg += "\nПропущу символы: " + " ".join(bad)
@@ -798,7 +877,19 @@ class App(tk.Tk):
             return
         if self.capturing:
             return
+        if kind == "chatkey":
+            self.chat_key_event(ev[1], ev[2])
+            return
+        if kind == "chat_done":
+            self.chat_finished()
+            return
         _, tag, action, vks = ev
+        if self.chat:
+            return
+        if tag == "chat" and action == "down":
+            if not self.drawing and not self.wheel and not self.calib_step:
+                self.open_chat()
+            return
         if tag == "calib" and action == "down":
             self.calib_point()
         elif tag == "esc" and action == "down":
@@ -813,6 +904,121 @@ class App(tk.Tk):
         elif isinstance(tag, tuple) and tag[0] == "preset" and action == "down":
             if not self.wheel and not self.calib_step:
                 self.draw_preset(tag[1])
+
+    # ---------- размер ----------
+    def letter_cap(self):
+        return layout.cap_px_for(self.cfg["minimap"], self.cfg["margin"], self.cfg["chars_per_line"])
+
+    # ---------- чат ----------
+    def open_chat(self):
+        live = self.cfg.get("chat_mode", "live") == "live"
+        self.drawing = True
+        self.chat = {
+            "live": live, "text": "", "items": [], "open": True, "abort": False,
+            "grid": layout.LiveGrid(self.cfg["minimap"], self.cfg["margin"], self.cfg["chars_per_line"]),
+            "queue": queue.Queue(),
+        }
+        self.chat_kb.start()
+        self.chat_overlay.show(live)
+        self.chat_overlay.set_text("")
+        self.status.set("Чат открыт: пиши, Enter — готово, Esc — отмена.")
+        if live:
+            cfg = dict(self.cfg)
+            threading.Thread(target=self._chat_worker, args=(self.chat, cfg), daemon=True).start()
+
+    def chat_key_event(self, kind, value):
+        ch = self.chat
+        if not ch or not ch["open"]:
+            return
+        if kind == "char":
+            for c in value:
+                ch["text"] += c
+                if ch["live"]:
+                    g = ch["grid"]
+                    before = (g.x, g.line)
+                    item = {"ch": c, "strokes": g.add(c), "before": before, "state": "queued"}
+                    ch["items"].append(item)
+                    ch["queue"].put(item)
+        elif kind == "back":
+            if not ch["text"]:
+                return
+            if ch["live"]:
+                live_items = [i for i in ch["items"] if i["state"] != "cancelled"]
+                if live_items and live_items[-1]["state"] == "queued":
+                    it = live_items[-1]
+                    it["state"] = "cancelled"
+                    ch["grid"].x, ch["grid"].line = it["before"]
+                    ch["text"] = ch["text"][:-1]
+                else:
+                    self.chat_overlay.flash("уже нарисовано")
+                    return
+            else:
+                ch["text"] = ch["text"][:-1]
+        elif kind == "enter":
+            self.close_chat(send=True)
+            return
+        elif kind == "esc":
+            self.close_chat(send=False)
+            return
+        self.chat_overlay.set_text(ch["text"])
+
+    def close_chat(self, send):
+        ch = self.chat
+        ch["open"] = False
+        self.chat_kb.stop()
+        self.chat_overlay.hide()
+        if not send:
+            ch["abort"] = True
+            for it in ch["items"]:
+                if it["state"] == "queued":
+                    it["state"] = "cancelled"
+        if ch["live"]:
+            ch["queue"].put(None)   # воркер дорисует очередь и завершится
+            if not send:
+                self.status.set("Чат отменён.")
+            return
+        # режим "по Enter": рисуем всю фразу целиком, подогнав размер
+        self.chat = None
+        self.drawing = False
+        if send and ch["text"].strip():
+            self.draw_text(ch["text"].strip())
+        else:
+            self.set_idle_status()
+
+    def chat_finished(self):
+        self.chat = None
+        self.drawing = False
+        self.set_idle_status()
+
+    def _chat_worker(self, ch, cfg):
+        d = drawer.Drawer(WinBackend(cfg), cfg["speed"], cfg.get("tuning"))
+        restore = cfg.get("restore_cursor", True)
+        try:
+            while True:
+                try:
+                    item = ch["queue"].get(timeout=0.3)
+                except queue.Empty:
+                    if d.active:
+                        d.end(restore)          # пауза в наборе - отпускаем Ctrl и мышь
+                    continue
+                if item is None:
+                    break
+                if item["state"] == "cancelled" or ch["abort"]:
+                    continue
+                item["state"] = "drawing"
+                if item["strokes"]:
+                    if not d.active:
+                        winput.wait_keys_released([0x11, 0x12], timeout=1.0)
+                        d.begin()
+                    for st in item["strokes"]:
+                        if ch["abort"] or not d.stroke(st, lambda: ch["abort"]):
+                            break
+                item["state"] = "done"
+        except Exception as e:
+            self.events.put(("status", "Ошибка при рисовании: %s" % e))
+        finally:
+            d.end(restore)
+            self.events.put(("chat_done",))
 
     # ---------- колесо ----------
     def wheel_presets(self):
@@ -888,7 +1094,7 @@ class App(tk.Tk):
             return
         if strokes is None:
             strokes, _ = layout.layout(text, self.cfg["minimap"], self.cfg["margin"],
-                                       self.cfg["max_letter_px"], self.cfg["valign"])
+                                       self.letter_cap(), self.cfg["valign"])
         if not strokes:
             return
         self.drawing = True
@@ -909,8 +1115,8 @@ class App(tk.Tk):
             # Пока зажаты Ctrl/Alt/Shift пользователя — ждём, иначе игра поймёт рисование иначе
             winput.wait_keys_released([0x10, 0x11, 0x12, 0x01], timeout=1.5)
             self.events.put(("status", "Рисую «%s»… (Esc — стоп)" % label))
-            ok = drawer.Drawer(WinBackend(cfg)).draw(
-                strokes, cfg["speed"],
+            ok = drawer.Drawer(WinBackend(cfg), cfg["speed"], cfg.get("tuning")).draw(
+                strokes,
                 should_abort=lambda: winput.is_pressed(winput.VK_ESCAPE),
                 restore_cursor=cfg.get("restore_cursor", True))
             self.events.put(("done", ("Нарисовано: «%s»" % label) if ok else "Остановлено (Esc)."))

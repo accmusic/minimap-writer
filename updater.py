@@ -15,7 +15,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 REPO = "accmusic/minimap-writer"
 ASSET_NAME = "MinimapWriter.exe"
 API_URL = "https://api.github.com/repos/%s/releases/latest" % REPO
