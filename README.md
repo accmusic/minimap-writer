@@ -126,4 +126,4 @@
 - `winput.py`: работа с мышью и клавиатурой Windows.
 - `start.bat`: запуск из исходников.
 - `updater.py`: проверка и установка обновлений (версия программы тут).
-- `.github/workflows/release.yml`: сборка exe на GitHub при новом теге `vX.Y.Z`.
+- `.github/workflows/release.yml`: сборка exe на GitHub при пуше в main с новой VERSION в updater.py.
