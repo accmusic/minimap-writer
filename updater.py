@@ -15,7 +15,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 REPO = "accmusic/minimap-writer"
 ASSET_NAME = "MinimapWriter.exe"
 API_URL = "https://api.github.com/repos/%s/releases/latest" % REPO
@@ -95,5 +95,9 @@ def download_and_restart(url, progress=lambda done, total: None):
             ":end\r\n"
             'del "%%~f0"\r\n' % (new, exe, exe)
         )
+    # Новый exe не должен унаследовать переменные PyInstaller от старого процесса,
+    # иначе он ищет свои файлы во временной папке старого и падает с ошибкой python312.dll
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     flags = 0x08000000  # CREATE_NO_WINDOW
-    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=env)
