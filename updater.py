@@ -3,9 +3,11 @@
 Обновление программы через GitHub Releases.
 
 Программа спрашивает у GitHub, какая версия последняя. Если новее,
-скачивает MinimapWriter.exe рядом со своим exe, закрывается,
-маленький .bat подменяет файл и запускает новую версию.
-Настройки (config.json) лежат рядом с exe и не трогаются.
+скачивает установщик MinimapWriter-Setup.exe во временную папку, закрывается,
+установщик тихо ставит новую версию поверх старой и запускает её.
+Настройки (config.json) лежат рядом с exe и установщиком не трогаются.
+(С 1.1.0 программа - папка с exe, а не один exe: так меньше ложных
+срабатываний антивирусов.)
 """
 
 import json
@@ -17,7 +19,7 @@ import urllib.request
 
 VERSION = "1.1.0"
 REPO = "accmusic/minimap-writer"
-ASSET_NAME = "MinimapWriter.exe"
+ASSET_NAME = "MinimapWriter-Setup.exe"
 API_URL = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
 
@@ -66,14 +68,22 @@ def cleanup_leftovers():
             pass
 
 
+def app_dir():
+    return os.path.dirname(os.path.abspath(sys.executable))
+
+
+def is_installed():
+    """Стоит ли программа через установщик (рядом есть деинсталлятор)."""
+    return os.path.exists(os.path.join(app_dir(), "unins000.exe"))
+
+
 def download_and_restart(url, progress=lambda done, total: None):
-    """Скачивает новый exe и запускает подмену. После вызова программу надо закрыть."""
+    """Скачивает установщик и запускает обновление. После вызова программу надо закрыть."""
     if not is_frozen():
-        raise RuntimeError("Обновление работает только в версии .exe")
-    exe = sys.executable
-    new = exe + ".new"
+        raise RuntimeError("Обновление работает только в установленной версии")
+    setup = os.path.join(tempfile.gettempdir(), "MinimapWriter-Setup-update.exe")
     req = urllib.request.Request(url, headers={"User-Agent": "MinimapWriter-updater"})
-    with urllib.request.urlopen(req, timeout=30) as r, open(new, "wb") as f:
+    with urllib.request.urlopen(req, timeout=30) as r, open(setup, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -83,29 +93,23 @@ def download_and_restart(url, progress=lambda done, total: None):
             f.write(chunk)
             done += len(chunk)
             progress(done, total)
-    if os.path.getsize(new) < 1_000_000:
-        os.remove(new)
+    if os.path.getsize(setup) < 1_000_000:
+        os.remove(setup)
         raise RuntimeError("Скачанный файл слишком маленький, обновление отменено")
 
+    exe = sys.executable
+    if is_installed():
+        # тихая установка поверх, потом запуск новой версии
+        run = ('"%s" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n'
+               'start "" "%s"\r\n' % (setup, exe))
+    else:
+        # переносная версия: открываем обычный установщик
+        run = 'start "" "%s"\r\n' % setup
     bat = os.path.join(tempfile.gettempdir(), "minimap_writer_update.bat")
     with open(bat, "w", encoding="utf-8") as f:
-        f.write(
-            "@echo off\r\n"
-            "chcp 65001 >nul\r\n"
-            "set n=0\r\n"
-            ":wait\r\n"
-            "ping -n 2 127.0.0.1 >nul\r\n"
-            "set /a n+=1\r\n"
-            'move /y "%s" "%s" >nul 2>nul && goto ok\r\n'
-            "if %%n%% lss 30 goto wait\r\n"
-            "goto end\r\n"
-            ":ok\r\n"
-            'start "" "%s"\r\n'
-            ":end\r\n"
-            'del "%%~f0"\r\n' % (new, exe, exe)
-        )
-    # Новый exe не должен унаследовать переменные PyInstaller от старого процесса,
-    # иначе он ищет свои файлы во временной папке старого и падает с ошибкой python312.dll
+        f.write("@echo off\r\nchcp 65001 >nul\r\nping -n 3 127.0.0.1 >nul\r\n" + run +
+                'del "%s" >nul 2>nul\r\ndel "%%~f0"\r\n' % ("" if not is_installed() else setup))
+    # Новый процесс не должен унаследовать переменные PyInstaller от старого
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_MEI", "_PYI"))}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     flags = 0x08000000  # CREATE_NO_WINDOW

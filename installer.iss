@@ -10,6 +10,9 @@ AppVersion={#MyAppVersion}
 AppVerName=Minimap Writer {#MyAppVersion}
 AppPublisher=accmusic
 AppPublisherURL=https://github.com/accmusic/minimap-writer
+VersionInfoVersion={#MyAppVersion}
+VersionInfoDescription=Minimap Writer Setup
+VersionInfoProductName=Minimap Writer
 ; Ставим в папку пользователя: не нужны права администратора,
 ; и программа сама может обновлять свой exe и хранить config.json рядом.
 PrivilegesRequired=lowest
@@ -33,7 +36,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "dist\MinimapWriter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\MinimapWriter\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -43,5 +46,10 @@ Name: "{autodesktop}\Minimap Writer"; Filename: "{app}\MinimapWriter.exe"; Tasks
 [Run]
 Filename: "{app}\MinimapWriter.exe"; Description: "{cm:LaunchProgram,Minimap Writer}"; Flags: nowait postinstall skipifsilent
 
+[InstallDelete]
+; остатки старых версий (1.0.x были одним exe и обновлялись подменой файла)
+Type: files; Name: "{app}\MinimapWriter.exe.new"
+
 [UninstallDelete]
 Type: files; Name: "{app}\MinimapWriter.exe.new"
+Type: filesandordirs; Name: "{app}\_internal"
