@@ -53,6 +53,7 @@ DEFAULT_CONFIG = {
     "chars_per_line": 5,      # размер: сколько букв помещается на ширину карты
     "chat_key": "8",          # клавиша чата
     "chat_mode": "live",      # live - рисовать сразу при наборе, enter - по Enter
+    "thickness": 1,           # 1 - обычная линия, 2-3 - обвести ещё раз (медленнее)
     "tuning": {},             # тонкая настройка скорости (см. drawer.py)
     "margin": 0.08,
     "valign": "center",
@@ -490,6 +491,11 @@ class App(tk.Tk):
         self.sp_size.bind("<Return>", lambda e: self.apply_settings())
 
         ttk.Label(st, text="Где писать:").grid(row=1, column=2, sticky="w", pady=(6, 0))
+        ttk.Label(st, text="Толщина:").grid(row=2, column=2, sticky="w", pady=(6, 0))
+        self.cb_thick = ttk.Combobox(st, values=["1 (быстро)", "2 (в 2 раза дольше)", "3 (в 3 раза дольше)"],
+                                     state="readonly", width=18)
+        self.cb_thick.grid(row=2, column=3, sticky="w", padx=(4, 16), pady=(6, 0))
+        self.cb_thick.bind("<<ComboboxSelected>>", lambda e: self.apply_settings())
         self.cb_valign = ttk.Combobox(st, values=list(VALIGN_RU.values()), state="readonly", width=18)
         self.cb_valign.grid(row=1, column=3, sticky="w", padx=(4, 16), pady=(6, 0))
         self.cb_valign.bind("<<ComboboxSelected>>", lambda e: self.apply_settings())
@@ -541,6 +547,7 @@ class App(tk.Tk):
         self.cb_draw.set(DRAW_KEY_RU.get(c["draw_key"], DRAW_KEY_RU["ctrl"]))
         self.sc_speed.set(c["speed"])
         self.sp_size.set(c["chars_per_line"])
+        self.cb_thick.current(max(0, min(2, int(c.get("thickness", 1)) - 1)))
         self.cb_valign.set(VALIGN_RU.get(c["valign"], VALIGN_RU["center"]))
         self.cb_move.set(MOVE_RU.get(c["move_method"], MOVE_RU["sendinput"]))
         self._loading = False
@@ -606,6 +613,7 @@ class App(tk.Tk):
         inv = {v: k for k, v in DRAW_KEY_RU.items()}
         c["draw_key"] = inv.get(self.cb_draw.get(), "ctrl")
         c["speed"] = int(self.sc_speed.get())
+        c["thickness"] = self.cb_thick.current() + 1 if self.cb_thick.current() >= 0 else 1
         try:
             c["chars_per_line"] = max(3, min(14, int(float(self.sp_size.get()))))
         except ValueError:
@@ -936,7 +944,7 @@ class App(tk.Tk):
                 if ch["live"]:
                     g = ch["grid"]
                     before = (g.x, g.line)
-                    item = {"ch": c, "strokes": g.add(c), "before": before, "state": "queued"}
+                    item = {"ch": c, "strokes": drawer.thicken(g.add(c), self.cfg.get("thickness", 1)), "before": before, "state": "queued"}
                     ch["items"].append(item)
                     ch["queue"].put(item)
         elif kind == "back":
@@ -1095,6 +1103,7 @@ class App(tk.Tk):
         if strokes is None:
             strokes, _ = layout.layout(text, self.cfg["minimap"], self.cfg["margin"],
                                        self.letter_cap(), self.cfg["valign"])
+            strokes = drawer.thicken(strokes, self.cfg.get("thickness", 1))
         if not strokes:
             return
         self.drawing = True

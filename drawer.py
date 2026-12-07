@@ -137,3 +137,20 @@ class Drawer:
         finally:
             self.end(restore_cursor)
         return ok
+
+
+def thicken(strokes, thickness=1, gap_px=2.0):
+    """
+    Толще линии: Dota рисует линию фиксированной толщины, поэтому
+    обводим каждый штрих ещё раз со сдвигом на gap_px. Время растёт в thickness раз.
+    """
+    thickness = max(1, int(thickness))
+    if thickness == 1:
+        return strokes
+    out = []
+    offsets = [(0, 0), (gap_px, gap_px * 0.6), (-gap_px * 0.6, gap_px)][:thickness]
+    for st in strokes:
+        for i, (dx, dy) in enumerate(offsets):
+            pts = [(x + dx, y + dy) for x, y in st]
+            out.append(pts if i % 2 == 0 else pts[::-1])
+    return out
