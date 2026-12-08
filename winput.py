@@ -5,6 +5,7 @@
 """
 
 import ctypes
+import os
 import ctypes.wintypes as wt
 import threading
 import time
@@ -341,9 +342,9 @@ user32.ToUnicodeEx.argtypes = (wt.UINT, wt.UINT, ctypes.c_char_p, ctypes.c_wchar
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 
 
-def _vk_to_text(vk, scan):
+def _vk_to_text(vk, scan, shift=None):
     state = (ctypes.c_ubyte * 256)()
-    if is_pressed(0x10):
+    if is_pressed(0x10) if shift is None else shift:
         state[0x10] = 0x80
     if user32.GetKeyState(0x14) & 1:
         state[0x14] = 0x01
@@ -360,22 +361,47 @@ def _vk_to_text(vk, scan):
 class ChatKeyboard:
     """callback(kind, value): kind = "char" | "enter" | "esc" | "back". Вызывается из потока хука."""
 
+    # Для отладки/автотестов: MW_CHAT_ACCEPT_INJECTED=1 - принимать и
+    # программные нажатия (SendInput). По умолчанию выключено.
+    ACCEPT_INJECTED = os.environ.get("MW_CHAT_ACCEPT_INJECTED") == "1"
+
     def __init__(self, callback):
         self.callback = callback
         self._thread = None
         self._tid = None
+        self._mods = set()                  # ФИЗИЧЕСКИ зажатые модификаторы
+        self._swallowed = set()             # клавиши, чьё нажатие мы проглотили
         self._proc = HOOKPROC(self._hook)   # ссылку держим, иначе сборщик мусора её удалит
+
+    def _phys(self, *vks):
+        return any(v in self._mods for v in vks)
 
     def _hook(self, code, wparam, lparam):
         if code == 0:
             kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             injected = kb.flags & LLKHF_INJECTED
             vk = kb.vkCode
-            if not injected and vk not in _PASS_VKS:
+            down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+            if vk in _PASS_VKS:
+                # Свои модификаторы считаем сами: пока программа рисует, она сама
+                # держит Ctrl (injected), и GetAsyncKeyState показал бы "Ctrl зажат" -
+                # тогда набранные буквы улетели бы в игру как Ctrl+буква.
+                if not injected:
+                    (self._mods.add if down else self._mods.discard)(vk)
+            elif not injected or self.ACCEPT_INJECTED:
                 # Ctrl/Alt + клавиша (например Alt+Shift, Ctrl+V) не трогаем
-                if is_pressed(0x11) or is_pressed(0x12):
+                if self._phys(0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5):
                     return user32.CallNextHookEx(None, code, wparam, lparam)
-                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                if not down:
+                    # Отпускание проглатываем только для тех клавиш, чьё нажатие
+                    # проглотили сами. Иначе (например, клавиша чата, нажатая ещё
+                    # до открытия) игра так и не узнала бы, что клавишу отпустили.
+                    if vk in self._swallowed:
+                        self._swallowed.discard(vk)
+                        return 1
+                    return user32.CallNextHookEx(None, code, wparam, lparam)
+                self._swallowed.add(vk)
+                if down:
                     try:
                         if vk == 0x0D:
                             self.callback("enter", None)
@@ -384,7 +410,7 @@ class ChatKeyboard:
                         elif vk == 0x08:
                             self.callback("back", None)
                         else:
-                            txt = _vk_to_text(vk, kb.scanCode)
+                            txt = _vk_to_text(vk, kb.scanCode, self._phys(0x10, 0xA0, 0xA1))
                             if txt and txt.isprintable():
                                 self.callback("char", txt)
                     except Exception:
@@ -395,6 +421,8 @@ class ChatKeyboard:
     def start(self):
         if self._thread and self._thread.is_alive():
             return
+        self._mods = {v for v in (0x10, 0xA0, 0xA1) if is_pressed(v)}
+        self._swallowed = set()
         ready = threading.Event()
 
         def run():

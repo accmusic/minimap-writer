@@ -167,3 +167,94 @@ class LiveGrid:
                    for st in font.GLYPHS[ch]]
         self.x += cw + font.LETTER_GAP
         return strokes
+
+
+# ---------------- несколько фраз на карте одновременно ----------------
+
+def strokes_yrange(strokes):
+    ys = [y for st in strokes for _, y in st]
+    return (min(ys), max(ys)) if ys else None
+
+
+class MapBoard:
+    """
+    Помнит, какие надписи сейчас видны на миникарте (линии в Dota гаснут сами
+    примерно через fade_seconds), и подбирает место для новой фразы: свободную
+    полосу выше или ниже видимых надписей, чтобы фразы не налезали друг на друга.
+    """
+
+    GAP_FRAC = 0.03          # зазор между надписями (доля высоты карты)
+    MIN_SIZE_FRAC = 0.45     # меньше этого от обычного размера букв - лучше подождать
+
+    def __init__(self):
+        self.items = []      # {"text", "y0", "y1", "expires"}; expires=None - ещё рисуется
+
+    @staticmethod
+    def key(text):
+        return " ".join(font.normalize(text).replace("|", " ").split())
+
+    def prune(self, now):
+        self.items = [i for i in self.items if i["expires"] is None or i["expires"] > now]
+
+    def visible(self, text, now):
+        self.prune(now)
+        k = self.key(text)
+        return any(self.key(i["text"]) == k for i in self.items)
+
+    def busy_until(self, now):
+        """Когда освободится хоть что-то (самая ранняя expires), или None."""
+        self.prune(now)
+        ex = [i["expires"] for i in self.items if i["expires"] is not None]
+        return min(ex) if ex else None
+
+    def free_bands(self, rect, margin, now):
+        left, top, w, h = rect
+        y_top, y_bot = top + h * margin, top + h * (1 - margin)
+        gap = h * self.GAP_FRAC
+        self.prune(now)
+        taken = sorted((i["y0"] - gap, i["y1"] + gap) for i in self.items)
+        bands, y = [], y_top
+        for a, b in taken:
+            if a > y:
+                bands.append((y, min(a, y_bot)))
+            y = max(y, b)
+        if y < y_bot:
+            bands.append((y, y_bot))
+        return [(a, b) for a, b in bands if b - a > 1]
+
+    def place(self, text, rect, margin, cap_px, now):
+        """
+        Возвращает (strokes, letter_px) для самой большой свободной полосы или
+        None, если места мало (буквы вышли бы меньше MIN_SIZE_FRAC от обычных).
+        """
+        left, top, w, h = rect
+        full, full_px = layout(text, rect, margin, cap_px, "center")
+        if not full:
+            return None
+        self.prune(now)
+        if not self.items:
+            return full, full_px
+        best = None
+        for a, b in self.free_bands(rect, margin, now):
+            sub = (left + w * margin, a, w * (1 - 2 * margin), b - a)
+            st, px = layout(text, sub, 0.0, cap_px, "center")
+            if st and (best is None or px > best[1]):
+                best = (st, px)
+        if best is None or best[1] < full_px * self.MIN_SIZE_FRAC:
+            return None
+        return best
+
+    def add(self, text, strokes):
+        r = strokes_yrange(strokes)
+        if not r:
+            return None
+        item = {"text": text, "y0": r[0], "y1": r[1], "expires": None}
+        self.items.append(item)
+        return item
+
+    def finish(self, item, now, fade_seconds):
+        if item is not None:
+            item["expires"] = now + fade_seconds
+
+    def clear(self):
+        self.items = []

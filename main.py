@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
     "chat_key": "8",          # клавиша чата
     "chat_mode": "live",      # live - рисовать сразу при наборе, enter - по Enter
     "thickness": 1,           # 1 - обычная линия, 2-3 - обвести ещё раз (медленнее)
+    "fade_seconds": 7.0,      # через сколько линия на миникарте гаснет сама (замерено в Dota)
     "tuning": {},             # тонкая настройка скорости (см. drawer.py)
     "margin": 0.08,
     "valign": "center",
@@ -64,6 +65,7 @@ DEFAULT_CONFIG = {
 }
 
 WHEEL_MAX = 8
+PENDING_MAX = 3          # сколько фраз можно "заказать" наперёд
 WHEEL_DEADZONE = 28      # ближе к центру - ничего не выбрано
 TAP_TIME = 0.25          # короче - режим "нажал и отпустил"
 ARROWS8 = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"]
@@ -381,6 +383,11 @@ class App(tk.Tk):
 
         self.events = queue.Queue()
         self.drawing = False
+        self.board = layout.MapBoard()   # какие надписи сейчас видны на карте
+        self.pending = []          # очередь фраз (text, delay), максимум PENDING_MAX
+        self.cur_item = None       # надпись, которая рисуется сейчас
+        self._retry_id = None
+        self.wheel_after_draw = False
         self.wheel = None          # состояние открытого колеса
         self.calib_step = 0
         self.calib_p1 = None
@@ -857,6 +864,7 @@ class App(tk.Tk):
         if kind == "done":
             self.drawing = False
             self.status.set(ev[1])
+            self._draw_finished(ev[2] if len(ev) > 2 else True)
             return
         if kind == "update_checked":
             self._on_update_checked(ev[1], ev[2], ev[3])
@@ -901,6 +909,9 @@ class App(tk.Tk):
         if tag == "calib" and action == "down":
             self.calib_point()
         elif tag == "esc" and action == "down":
+            if self.pending or self._retry_id:
+                self.clear_pending("Очередь фраз очищена.")
+            self.wheel_after_draw = False
             if self.wheel:
                 self.close_wheel()
             if self.calib_step:
@@ -992,11 +1003,21 @@ class App(tk.Tk):
             self.draw_text(ch["text"].strip())
         else:
             self.set_idle_status()
+            if self.pending:
+                self._try_next()
 
     def chat_finished(self):
+        ch = self.chat
         self.chat = None
         self.drawing = False
+        if ch and ch.get("live") and ch.get("text", "").strip() and not ch.get("abort"):
+            # живой чат пишет на всю карту: пока не погаснет, новые фразы ждут
+            l, t, w, h = self.cfg["minimap"]
+            self.board.items.append({"text": ch["text"], "y0": t, "y1": t + h,
+                                     "expires": time.time() + float(self.cfg.get("fade_seconds", 7.0))})
         self.set_idle_status()
+        if self.pending:
+            self._try_next()
 
     def _chat_worker(self, ch, cfg):
         d = drawer.Drawer(WinBackend(cfg), cfg["speed"], cfg.get("tuning"))
@@ -1033,7 +1054,13 @@ class App(tk.Tk):
         return self.cfg["presets"][:WHEEL_MAX]
 
     def wheel_key(self, action):
-        if self.drawing or self.calib_step:
+        if self.calib_step:
+            return
+        if self.drawing:
+            # Пока рисуем, курсор занят миникартой - колесо откроем сразу после
+            if action == "down" and self.wheel is None and not self.chat:
+                self.wheel_after_draw = True
+                self.status.set("Колесо откроется, как только закончу рисовать…")
             return
         if action == "down":
             if self.wheel is None:
@@ -1098,18 +1125,94 @@ class App(tk.Tk):
             self.draw_text(t, 3.0)
 
     def draw_text(self, text, delay=0.0, strokes=None):
-        if self.drawing:
+        if strokes is not None:
+            # готовые штрихи (рамка) - рисуем как есть, если свободно
+            if self.drawing:
+                return
+            self._start_draw(strokes, text, delay, None)
             return
-        if strokes is None:
-            strokes, _ = layout.layout(text, self.cfg["minimap"], self.cfg["margin"],
-                                       self.letter_cap(), self.cfg["valign"])
-            strokes = drawer.thicken(strokes, self.cfg.get("thickness", 1))
+        self.request_text(text, delay)
+
+    # Несколько фраз подряд: вторая фраза пишется выше/ниже видимой первой,
+    # а если её выбрали, пока первая ещё рисуется, - сразу после неё.
+    def request_text(self, text, delay=0.0):
+        text = text.strip()
+        if not text:
+            return
+        label = text.replace("|", " ")
+        now = time.time()
+        if self.board.visible(text, now):
+            self.status.set("«%s» уже на карте." % label)
+            return
+        k = layout.MapBoard.key(text)
+        if any(layout.MapBoard.key(t) == k for t, _ in self.pending):
+            return
+        if len(self.pending) >= PENDING_MAX:
+            self.status.set("Очередь полная (%d), «%s» пропущено." % (PENDING_MAX, label))
+            return
+        self.pending.append((text, delay))
+        if self.drawing:
+            self.status.set("Рисую… дальше: %s" % self._pending_labels())
+        else:
+            self._try_next()
+
+    def _pending_labels(self):
+        return ", ".join("«%s»" % t.replace("|", " ") for t, _ in self.pending)
+
+    def clear_pending(self, msg=None):
+        self.pending = []
+        if self._retry_id:
+            self.after_cancel(self._retry_id)
+            self._retry_id = None
+        if msg:
+            self.status.set(msg)
+
+    def _try_next(self):
+        self._retry_id = None
+        if self.drawing or self.chat or not self.pending:
+            return
+        text, delay = self.pending[0]
+        now = time.time()
+        placed = self.board.place(text, self.cfg["minimap"], self.cfg["margin"], self.letter_cap(), now)
+        if placed is None:
+            until = self.board.busy_until(now)
+            wait = max(0.2, until - now) if until else 0.5
+            self.status.set("Жду, пока исчезнет прошлая надпись… (%.0f с) очередь: %s"
+                            % (math.ceil(wait), self._pending_labels()))
+            self._retry_id = self.after(int(wait * 1000) + 50, self._try_next)
+            return
+        self.pending.pop(0)
+        strokes = drawer.thicken(placed[0], self.cfg.get("thickness", 1))
+        item = self.board.add(text, placed[0])
+        self._start_draw(strokes, text.replace("|", " "), delay, item)
+
+    def _start_draw(self, strokes, label, delay, item):
         if not strokes:
             return
         self.drawing = True
+        self.cur_item = item
         cfg = dict(self.cfg)
-        label = text.replace("|", " ")
         threading.Thread(target=self._draw_worker, args=(strokes, cfg, delay, label), daemon=True).start()
+
+    def _draw_finished(self, ok):
+        item, self.cur_item = self.cur_item, None
+        if item is not None:
+            if ok:
+                self.board.finish(item, time.time(), float(self.cfg.get("fade_seconds", 7.0)))
+            else:
+                self.board.items = [i for i in self.board.items if i is not item]
+        if not ok:
+            self.clear_pending()
+        if self.wheel_after_draw:
+            self.wheel_after_draw = False
+            p = winput.parse_hotkey(self.cfg.get("wheel_key", ""))
+            if p and self.wheel is None and not self.pending:
+                self.open_wheel()
+                if self.wheel and not winput.is_pressed(p[1]):
+                    self.wheel["mode"] = "tap"   # уже отпустил - колесо ждёт второго нажатия
+                return
+        if self.pending:
+            self._try_next()
 
     def _draw_worker(self, strokes, cfg, delay, label):
         try:
@@ -1119,7 +1222,7 @@ class App(tk.Tk):
                     self.events.put(("status", "Переключись в игру! Рисую через %d…" % math.ceil(end - time.time())))
                     time.sleep(0.2)
                     if winput.is_pressed(winput.VK_ESCAPE):
-                        self.events.put(("done", "Отменено."))
+                        self.events.put(("done", "Отменено.", False))
                         return
             # Пока зажаты Ctrl/Alt/Shift пользователя — ждём, иначе игра поймёт рисование иначе
             winput.wait_keys_released([0x10, 0x11, 0x12, 0x01], timeout=1.5)
@@ -1128,9 +1231,9 @@ class App(tk.Tk):
                 strokes,
                 should_abort=lambda: winput.is_pressed(winput.VK_ESCAPE),
                 restore_cursor=cfg.get("restore_cursor", True))
-            self.events.put(("done", ("Нарисовано: «%s»" % label) if ok else "Остановлено (Esc)."))
+            self.events.put(("done", ("Нарисовано: «%s»" % label) if ok else "Остановлено (Esc).", ok))
         except Exception as e:
-            self.events.put(("done", "Ошибка при рисовании: %s" % e))
+            self.events.put(("done", "Ошибка при рисовании: %s" % e, False))
 
     def test_frame(self):
         l, t, w, h = self.cfg["minimap"]
