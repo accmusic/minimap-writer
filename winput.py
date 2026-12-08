@@ -121,10 +121,20 @@ DRAW_KEYS = {
 }
 
 
+# Модификаторы, которые сейчас зажала сама программа (Ctrl при рисовании):
+# горячие клавиши не должны считать их «лишними», иначе 7 во время
+# рисования выглядит как Ctrl+7 и не срабатывает.
+HELD_BY_US = set()
+_GENERIC = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12}
+
+
 def key(vk_scan, down):
     if not vk_scan:
         return
     vk, scan = vk_scan
+    for v in (vk, _GENERIC.get(vk)):
+        if v:
+            (HELD_BY_US.add if down else HELD_BY_US.discard)(v)
     inp = INPUT(type=INPUT_KEYBOARD)
     inp.ki.wVk = vk
     inp.ki.wScan = scan
@@ -249,7 +259,8 @@ class HotkeyPoller:
                     if all(is_pressed(m) for m in mods):
                         # без модификаторов срабатываем, только если
                         # не зажато ничего лишнего (Ctrl+1 != 1)
-                        extra = [m for m in (0x11, 0x12, 0x10) if m not in mods and is_pressed(m)]
+                        extra = [m for m in (0x11, 0x12, 0x10)
+                                 if m not in mods and m not in HELD_BY_US and is_pressed(m)]
                         if not mods and extra:
                             continue
                         fired_vks.add(vk)
